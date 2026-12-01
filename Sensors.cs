@@ -365,6 +365,28 @@ namespace TBMini
                 if (chg && inMw < 500000) chargeW = inMw / 1000.0;
             }
 
+            /// Watts leaving the battery right now (0 when it is not discharging), with handles of its own so it is safe
+            /// from any thread (the panel's sensor poll keeps the shared ones). NaN when no battery answers.
+            public static double DrainOnce()
+            {
+                if (CM_Get_Device_Interface_List_SizeW(out int len, ref BatteryClass, null, PRESENT) != 0 || len <= 1) return double.NaN;
+                var buf = new char[len];
+                if (CM_Get_Device_Interface_ListW(ref BatteryClass, null, buf, len, PRESENT) != 0) return double.NaN;
+                double outMw = 0; bool any = false;
+                foreach (var path in new string(buf).Split(new[] { '\0' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    using var h = CreateFileW(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x80, IntPtr.Zero);
+                    if (h.IsInvalid) continue;
+                    uint wait = 0;
+                    if (!DeviceIoControl(h, IOCTL_BATTERY_QUERY_TAG, ref wait, 4, out uint tag, 4, out _, IntPtr.Zero) || tag == 0) continue;
+                    var w = new WaitStatus { Tag = tag };
+                    if (!DeviceIoControl(h, IOCTL_BATTERY_QUERY_STATUS, ref w, Marshal.SizeOf<WaitStatus>(), out Status s, Marshal.SizeOf<Status>(), out _, IntPtr.Zero)) continue;
+                    any = true;
+                    if (s.Rate != int.MinValue && (s.PowerState & BATTERY_DISCHARGING) != 0 && s.Rate < 0) outMw += -(double)s.Rate;
+                }
+                return any && outMw < 500000 ? outMw / 1000.0 : (any ? 0 : double.NaN);
+            }
+
             public static void Close()
             {
                 if (_h != null) foreach (var h in _h) h.Dispose();
@@ -433,6 +455,12 @@ namespace TBMini
         /// The dGPU's enforced power limit in W, only if it is already awake (D0; never wakes it), else null. On USB-C power
         /// this is the EC's cap: about 15 W on 65 W or less, about 30 W on 100 W. Its own NVML init/shutdown pair (NVML
         /// reference-counts them), so it does not disturb the panel's sensor reads.
+        /// Watts the battery is giving right now (0 when it is not discharging; NaN if unknown). Safe from any thread.
+        public static double BatteryDrainW()
+        {
+            try { return Battery.DrainOnce(); } catch { return double.NaN; }
+        }
+
         public static int? DgpuPowerLimitW()
         {
             try { if (DGpu.State() != GpuPower.Active) return null; } catch { return null; }

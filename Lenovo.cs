@@ -53,8 +53,10 @@ namespace TBMini
 
     /// What powers the laptop:
     ///   None - battery.
-    ///   Weak - a charger that cannot keep up: Windows reports PowerSupplyStatus.Inadequate (the battery discharges while
-    ///          plugged in, e.g. a 45 W USB-C PD charger). Latched until AC drops (every charger unplugged), the laptop
+    ///   Weak - a charger that cannot keep up: the battery discharges (3 W or more) while plugged in, e.g. a 45 W
+    ///          charger under load. (Windows' PowerSupplyStatus.Inadequate / "slow charger" is not used: Windows sets it
+    ///          for any charger below the laptop's rating, measured even while the battery charges at 30 W on 45 W.)
+    ///          Latched until AC drops (every charger unplugged), the laptop
     ///          resumes, the barrel adapter is seen, or auto adjust is switched on again: Inadequate depends on load,
     ///          and switching to Saver would otherwise flip it straight back.
     ///   Slow - any USB-C PD charger (Lenovo's adapter type, see AdapterType). Windows calls these Adequate even though
@@ -63,8 +65,7 @@ namespace TBMini
     public static class Charger
     {
         static readonly Type Pm = Type.GetType("Windows.System.Power.PowerManager, Windows.System.Power, ContentType=WindowsRuntime", false);
-        static readonly System.Reflection.PropertyInfo Supply = Pm?.GetProperty("PowerSupplyStatus");
-        static volatile bool _weak;          // Inadequate was seen since the charger was plugged in
+        static volatile bool _weak;          // the battery was seen draining since the charger was plugged in
 
         public static ChargerKind Current
         {
@@ -75,7 +76,7 @@ namespace TBMini
                 if (adapter < 0 && _seenValid) return ChargerKind.Slow;        // Lenovo signal briefly unreadable: no Geek until known
                 if (adapter == 0) { _weak = false; return ChargerKind.Full; }   // the barrel is never "weak", whatever the load
                 if (adapter == 1) return ChargerKind.Weak;      // Lenovo: "not supported", too weak to run the laptop
-                if (SupplyInadequate()) _weak = true;
+                if (Draining()) _weak = true;
                 if (_weak) return ChargerKind.Weak;
                 return adapter > 0 ? ChargerKind.Slow : ChargerKind.Full;   // -1: no Lenovo signal, nothing says it is slow
             }
@@ -83,10 +84,25 @@ namespace TBMini
 
         public static bool Limited(ChargerKind k) => k == ChargerKind.Weak || k == ChargerKind.Slow;
 
-        static bool SupplyInadequate()
+        const double DrainW = 3;            // below this a discharge reading is noise, not a charger falling behind
+        const int SettleMs = 6000;          // right after a plug-in the battery can still report discharging
+        static readonly object DrainGate = new object();
+        static bool _drainCached, _drain;
+        static int _drainTick, _plugTick = Environment.TickCount - SettleMs;
+
+        /// Plugged in and the battery giving at least DrainW (cached for a second; ignored for SettleMs after a plug-in).
+        static bool Draining()
         {
-            try { var v = Supply?.GetValue(null); return v != null && Convert.ToInt32(v) == 1; /*PowerSupplyStatus.Inadequate*/ }
-            catch { return false; }
+            if (unchecked(Environment.TickCount - _plugTick) < SettleMs) return false;
+            lock (DrainGate)
+            {
+                int now = Environment.TickCount;
+                if (_drainCached && unchecked(now - _drainTick) < 1000) return _drain;
+                double w = Sensors.BatteryDrainW();
+                _drain = !double.IsNaN(w) && w >= DrainW;
+                _drainTick = now; _drainCached = true;
+                return _drain;
+            }
         }
 
         // GBMD (EnergyDrv IOCTL_BATTERY, input 0xFF) reports the EC's adapter type ADPI (EC 0xA3 bits 4-5):
@@ -124,12 +140,13 @@ namespace TBMini
         }
 
         /// Drops the cached adapter type so the next read goes to the EC (call when a charger event arrives).
-        public static void Invalidate() { lock (AdapterGate) _adapterCached = false; }
+        public static void Invalidate() { lock (AdapterGate) _adapterCached = false; lock (DrainGate) _drainCached = false; }
 
         /// AC was plugged or unplugged: a new charger starts un-latched.
         public static void PlugChanged()
         {
-            Interlocked.Increment(ref _gen); _weak = false; _pd = 0;
+            Interlocked.Increment(ref _gen); _weak = false; _pd = 0; _plugTick = Environment.TickCount;
+            lock (DrainGate) _drainCached = false;
             lock (AdapterGate) { _lastGood = -1; _adapterCached = false; }   // never fall back to the previous charger's type
         }
 
@@ -188,12 +205,29 @@ namespace TBMini
             return c;
         }
 
+        static void Hook(string evName, Action changed)
+        {
+            try
+            {
+                var ev = Pm?.GetEvent(evName);
+                if (ev == null) return;
+                var add = (Func<EventHandler<object>, System.Runtime.InteropServices.WindowsRuntime.EventRegistrationToken>)Delegate.CreateDelegate(
+                    typeof(Func<EventHandler<object>, System.Runtime.InteropServices.WindowsRuntime.EventRegistrationToken>), ev.GetAddMethod());
+                var remove = (Action<System.Runtime.InteropServices.WindowsRuntime.EventRegistrationToken>)Delegate.CreateDelegate(
+                    typeof(Action<System.Runtime.InteropServices.WindowsRuntime.EventRegistrationToken>), ev.GetRemoveMethod());
+                System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeMarshal.AddEventHandler(add, remove, new EventHandler<object>((o, e) => { Invalidate(); changed(); }));
+            }
+            catch { }
+        }
+
         /// changed runs (on a thread-pool thread) when Windows reports a different power supply status. Event-driven:
         /// nothing polls in the background. (Lenovo's LENOVO_AC_PD_EVENT exists in WMI but has no provider here.)
         public static bool Subscribe(Action changed)
         {
             try
             {
+                // the charger falling behind shows as the battery status changing (charging/idle -> discharging)
+                Hook("BatteryStatusChanged", changed);
                 var ev = Pm?.GetEvent("PowerSupplyStatusChanged");
                 if (ev == null) return false;
                 // WinRT events cannot be added through EventInfo.AddEventHandler; go through the runtime's WinRT helper
