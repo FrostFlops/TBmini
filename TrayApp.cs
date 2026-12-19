@@ -294,7 +294,7 @@ namespace TBMini
                         : barrel || pd == PdClass.Upto100 ? GpuAuto.Chg.Strong
                         : pd == PdClass.Upto65 ? GpuAuto.Chg.Small
                         : GpuAuto.Chg.Unknown;
-                var ev = plugged ? GpuAuto.Ev.Connect : !online ? GpuAuto.Ev.Battery : GpuAuto.Ev.Recheck;
+                var ev = !online ? GpuAuto.Ev.Battery : plugged ? GpuAuto.Ev.Connect : GpuAuto.Ev.Recheck;
 
                 await RefreshGpuAsync();
                 if (Stale()) return;
@@ -466,7 +466,9 @@ namespace TBMini
                 try { msg = await Task.Run(ApplyAfterBoot); }
                 finally { _busy = false; }
                 ScheduleAuto(1500);                          // after the boot work, so the first auto check is not lost to _busy
-                ScheduleUsbc(6000, plugged: false);          // undo a GPU override a previous run left behind if its reason is gone
+                // the first start in this logon (a power-on or a new sign-in) counts as connecting the charger plugged in now,
+                // which TBMini could not see being connected; a restart within the logon only undoes stale overrides
+                ScheduleUsbc(6000, plugged: GpuAuto.FirstStartThisLogon());
                 _ = Task.Run(() => WinPowerMode.Unify());    // one Windows power mode for both sources from the start
                 if (msg != null) Balloon(msg);
                 _ = Task.Run(() => ReconcileDgpu(10000));

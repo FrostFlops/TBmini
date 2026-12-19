@@ -1,3 +1,5 @@
+using System;
+using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
 namespace TBMini
@@ -23,13 +25,16 @@ namespace TBMini
     ///
     /// Plus: if the GPU is no longer where TBMini put it, the user (or Lenovo's software) changed it, so the state is
     /// None. With auto adjust off nothing happens and the state is None (turning it off clears it: TBMini owes nothing).
-    /// Only connecting a charger starts an override; undoing one happens on any event (also resume / startup). Unknown
+    /// Only connecting a charger starts an override; undoing one happens on any event (also resume / startup). TBMini's
+    /// first start in a Windows logon (each power-on, or signing in again) counts as connecting the charger that is
+    /// plugged in, since it was connected while TBMini could not see it; TBMini restarting within the logon (e.g. after
+    /// an update) is a Recheck, so a GPU mode picked on that charger stays. Unknown
     /// GPU mode, dGPU direct (needs a restart) or an unknown charger class: no switch. If a switch fails the caller keeps
     /// the old state, so the next event tries again.
     static class GpuAuto
     {
         /// Connect = a charger was connected (plug-in, or a swap that kept AC on); Battery = AC was removed;
-        /// Recheck = resume or startup (only undoes TBMini's overrides, never starts one).
+        /// Recheck = resume, or TBMini restarted within the same logon (only undoes TBMini's overrides, never starts one).
         public enum Ev { Connect, Battery, Recheck }
 
         /// Small = USB-C 65 W or less; Strong = USB-C 100 W or the barrel adapter; Unknown = USB-C of unknown class.
@@ -86,6 +91,51 @@ namespace TBMini
                 else using (var k = Registry.CurrentUser.OpenSubKey(@"Software\TBMini", true)) k?.DeleteValue("AutoGpu", false);
             }
             catch { }
+        }
+
+        /// True on TBMini's first start in this Windows logon (a power-on or a new sign-in); false when TBMini restarts
+        /// within the same logon, or when the logon time cannot be read (then startup stays a Recheck).
+        public static bool FirstStartThisLogon()
+        {
+            long logon = LogonTime();
+            if (logon <= 0) return false;
+            try
+            {
+                using var k = Registry.CurrentUser.CreateSubKey(@"Software\TBMini");
+                if (k.GetValue("LogonSeen") is long seen && seen == logon) return false;
+                k.SetValue("LogonSeen", logon, RegistryValueKind.QWord);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode)]
+        static extern bool WTSQuerySessionInformationW(IntPtr server, int sessionId, int infoClass, out IntPtr buffer, out int bytes);
+
+        [DllImport("wtsapi32.dll")]
+        static extern void WTSFreeMemory(IntPtr memory);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct WtsInfo   // WTSINFOW
+        {
+            public int State, SessionId, InBytes, OutBytes, InFrames, OutFrames, InCompressed, OutCompressed;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string WinStation;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 17)] public string Domain;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 21)] public string User;
+            public long Connect, Disconnect, LastInput, Logon, Current;
+        }
+
+        /// When this Windows session was logged on (FILETIME, UTC), or 0 if unknown.
+        internal static long LogonTime()
+        {
+            try
+            {
+                // WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfo
+                if (!WTSQuerySessionInformationW(IntPtr.Zero, -1, 24, out IntPtr p, out int n) || p == IntPtr.Zero) return 0;
+                try { return n >= Marshal.SizeOf(typeof(WtsInfo)) ? ((WtsInfo)Marshal.PtrToStructure(p, typeof(WtsInfo))).Logon : 0; }
+                finally { WTSFreeMemory(p); }
+            }
+            catch { return 0; }
         }
     }
 }
